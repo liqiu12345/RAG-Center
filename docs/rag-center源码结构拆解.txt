@@ -1,0 +1,685 @@
+================================================================================
+RAG Center 源码结构拆解（快速吃透版）
+生成目的：按「调用顺序」讲清有意义的代码文件、彼此关系，以及每文件干什么
+项目路径：rag-center/
+================================================================================
+
+【一句话定位】
+轻量多租户 RAG 能力中心：知识库/文档管理 + 异步索引（切分/向量/ES）
++ 多模式检索（vector / bm25 / hybrid）+ 可选精排/证据编排
++ 有界 Agentic Research（Planner→Retrieve→Decider→Supplement→Finalizer）。
+后端 FastAPI；向量 PostgreSQL+pgvector；关键词 Elasticsearch；任务 Celery+Redis。
+
+
+================================================================================
+【0】建议阅读顺序（按吃透路径，不是按目录字母序）
+================================================================================
+
+第 1 站：入口与骨架
+  1. README.md / pyproject.toml
+  2. app/main.py
+  3. app/api/v1/router.py + deps.py + routes/*
+  4. app/core/config.py, auth.py, exceptions.py
+
+第 2 站：数据模型（脑中建 ER 图）
+  5. app/models/* （Tenant → ApiKey / KnowledgeBase → Document → Chunk → ChunkRelation）
+  6. app/db/session.py + repositories/*
+
+第 3 站：入库主链路（写路径）
+  7. routes/documents.py → document_service → indexing_service → Celery task
+  8. parsers + markdown_splitter + embedding + pgvector + elasticsearch
+
+第 4 站：检索主链路（读路径）
+  9. routes/rag.py → rag_service.retrieve
+ 10. tenant/plan_* + retrieve_policy（套餐与档位）
+ 11. query pipeline → retrieve_once → hybrid/RRF → graph → rerank → context → evidence
+
+第 5 站：Research 主链路
+ 12. research_service + planner/decider/supplement/finalizer
+ 13. research_parallel_retrieval（复用 retrieve_once）
+
+第 6 站：前端 / 评测 / 运维脚本（按需）
+ 14. frontend/src/*
+ 15. eval/core/* + scripts/*
+
+
+================================================================================
+【1】整体分层与逻辑关系（谁调用谁）
+================================================================================
+
+请求进入后固定走这条「洋葱」：
+
+  HTTP
+    → middleware（请求日志 / FlowRunToken）
+    → API Router（/api/v1/...）
+    → deps.get_current_tenant（Bearer API Key → TenantContext）
+    → routes/*.py（薄：只做参数绑定 + 调 Service）
+    → services/*（业务编排，真正逻辑）
+         ├─ repositories/*（SQLAlchemy CRUD）
+         ├─ providers/*（外部能力适配：Embedding/LLM/向量库/ES/Rerank/Parser/Query）
+         └─ tenant/*（套餐能力上限 + 检索档位预设）
+    → schemas/*（Pydantic 请求/响应）
+    → models/*（表结构）
+
+异步旁路（索引）：
+  DocumentService 落库 status=PROCESSING
+    → celery index_document_task
+      → IndexingService.index_existing_document
+        → parse → split → embed → PgVector + ES
+
+Research 对 Retrieve 的复用关系：
+  ResearchService
+    → ResearchParallelRetrievalService
+      → RetrieveOnceService.execute   ←── 与 /rag/retrieve 共用「单次确定性检索」内核
+  RagService.retrieve 在 retrieve_once 之外还包了：套餐策略、限流、query rewrite、evidence LLM、观测
+
+
+--------------------------------------------------------------------------------
+ASCII 总览图
+--------------------------------------------------------------------------------
+
+  [Frontend React]
+       | HTTP Bearer
+  [FastAPI app.main]
+       |
+  +----+----+------------------+
+  | Auth    | KB/Docs          | RAG
+  | /auth   | /knowledge-bases | /rag/retrieve
+  |         | /documents       | /rag/research
+  +----+----+--------+---------+
+       |             |
+       v             v
+  AuthMeService   DocumentService / KnowledgeBaseService / IndexVersionService
+                         |
+                         +--(async)--> Celery Worker --> IndexingService
+                         |                                  |
+                         |                     Embedding + PgVector + ES
+                         |
+                  RagService / ResearchService
+                         |
+            QueryPipeline → RetrieveOnce → Hybrid/RRF
+                         → GraphInject → Rerank → ContextExpand → Evidence
+
+
+================================================================================
+【2】两条核心业务流水线（先记流程，再对文件）
+================================================================================
+
+---------------------------------------------------------------------------
+A. 文档入库 / 索引（写路径）
+---------------------------------------------------------------------------
+
+  上传 API
+    → 校验扩展名、租户配额
+    → 落盘（文件）或直接带正文
+    → Document 表 status=PROCESSING
+    → Celery: index_document_task(document_id)
+        1) prepare_document_content：若无正文则 parser 解析（pdf/docx/md）
+        2) MarkdownStructuredSplitter.split：结构化切块（含表格/引用指针）
+        3) build_retrieval_text（非 legacy v1）：文档名+章节+正文拼检索文本
+        4) EmbeddingProvider.embed_texts
+        5) PgVectorStore.add_chunks（向量）
+        6) ElasticsearchKeywordSearchProvider.add_chunks（可选关键词）
+        7) pointer 类 chunk 仅写 DB（零向量，不参与相似度）
+        8) status=SUCCESS / FAILED
+
+  整库重建索引版本：
+    IndexVersionService.queue_rebuild
+      → rebuild_knowledge_base_index_task
+        → 对每篇文档 index_document_version
+        → ReferenceRelationService.rebuild（解析「见《xx》第 n 节」等引用边）
+        → 版本状态 ready，可 activate
+
+要点：
+  - 同步请求只「建档+入队」；真正算力在 Worker。
+  - 当前切分主力是 markdown_splitter；text_splitter 是遗留定长切分，索引路径不用。
+  - 引用关系只在整库 rebuild 时建，普通单文档上传不建。
+
+
+---------------------------------------------------------------------------
+B. 普通检索 /retrieve（读路径）
+---------------------------------------------------------------------------
+
+  POST /api/v1/rag/retrieve
+    1) PlanResolver：按租户 plan（free/standard/pro）取能力与限额
+    2) resolve_retrieve_request：按 profile（speed/balanced/quality/custom）固化参数
+    3) 校验 KB 归属、解析 index_version（默认 KB.active_index_version，现默认 v2）
+    4) RateLimit（QPS + 日限额）
+    5) QueryProcessorPipeline：可选 LLM rewrite + 同义词扩展 → search_query
+    6) RetrieveOnceService.execute：
+         a. RagService._retrieve_multi_kb
+            - vector：pgvector 相似度
+            - bm25：ES
+            - hybrid：双路并行 + HybridSearchService.fuse_by_rrf
+         b. filter_retrieval_candidates（过滤低信息量等）
+         c. GraphCandidateExpansionService（非 v1：按 chunk_relations 注入相关块）
+         d. _maybe_rerank（Qwen3 / noop）
+         e. ContextExpansionService（邻居块 + 引用目标，拼上下文）
+    7) EvidenceOrchestrationService（可选 LLM 证据编排，默认档位多为关）
+    8) 组装 RetrieveData + metadata（含 tenant_policy、各阶段耗时/降级信息）
+
+
+档位速记（retrieve_presets.py）：
+  speed    ：vector，无 rerank，无 rewrite
+  balanced ：hybrid，无 rerank，无 rewrite   ← 默认
+  quality  ：hybrid 更宽候选 + rerank + rewrite
+  custom   ：允许请求体覆盖高级字段，但仍受套餐天花板约束
+
+套餐速记（plan_presets.py）：
+  free     ：仅 speed；无 hybrid/rerank/research
+  standard ：speed/balanced/custom；hybrid；无 research
+  pro      ：全档位 + research + evidence/rewrite 能力
+
+
+---------------------------------------------------------------------------
+C. Research /research（有界多轮）
+---------------------------------------------------------------------------
+
+  固定产品合同（覆盖普通 retrieve 的档位差异）：
+    profile≈quality 合同、index_version=v2、hybrid、rerank=on、query rewrite=off、evidence LLM=off
+
+  ResearchService.run 状态机：
+    planning
+      → ResearchPlannerService（FAST LLM）：问题类型 + aspects + 初始 queries
+    retrieving
+      → ResearchParallelRetrievalService 并行多 query
+          每个 query 调 RetrieveOnceService.execute
+      → ResearchCandidateFusionService 融合候选
+    deciding
+      → ResearchDeciderService（FAST LLM）：证据是否 complete；缺哪些 aspect；补查 queries
+    supplementing（最多再 1 轮，受 MAX_RESEARCH_ROUNDS / 超时 / LLM 预算约束）
+      → ResearchSupplementService → 再次并行 retrieve_once → fusion
+    finalizing
+      → ResearchFinalizerService（STRONG LLM）：最终 answer + evidence_pack
+    completed
+
+停止原因示例：evidence_complete / max_rounds / timeout / degraded /
+               duplicate_query / no_new_evidence / budget_exhausted
+
+
+================================================================================
+【3】目录地图（有意义 vs 可略读）
+================================================================================
+
+必读（业务主干）
+  app/main.py
+  app/api/v1/**
+  app/core/**
+  app/models/**
+  app/schemas/**
+  app/services/**
+  app/providers/**
+  app/repositories/**
+  app/tenant/**
+  app/tasks/**
+  app/utils/markdown_splitter.py, document_storage.py, api_key_crypto.py, status.py
+  frontend/src/**
+  migrations/versions/*（了解表演进即可）
+
+重要但可后读
+  app/observability/**
+  eval/core/**
+  scripts/**（运维/评测入口）
+  tests/**（当行为说明书）
+  data/**（样例知识库语料）
+  docs/**（已有深度解析文）
+
+可略 / 非运行时源码
+  .venv / frontend/node_modules / logs / output / eval/results
+  _tmp_samples（临时扩写脚本）
+  rag-center/rag-center/ 嵌套目录：像一份独立拷贝/子仓库（自带 .git、compose），
+    日常开发以根目录 app/ 为准，避免改错副本。
+
+
+================================================================================
+【4】按层拆解：每个有意义文件干什么
+================================================================================
+
+---------------------------------------------------------------------------
+4.1 入口与核心基础设施 app/core + app/main + celery
+---------------------------------------------------------------------------
+
+app/main.py
+  FastAPI 应用入口。lifespan 里创建/关闭外部 HTTP 连接池；挂中间件与统一异常处理；
+  include_router(api_router)。
+
+app/celery_app.py
+  Celery 应用：broker/backend 来自 settings；imports 注册 indexing 任务。
+
+app/core/config.py
+  pydantic-settings：数据库、Embedding/LLM/Rerank/ES、切分参数、鉴权、Celery、
+  Langfuse、上传限制等。get_settings() 带 lru_cache。
+
+app/core/auth.py
+  TenantContext；解析 Authorization: Bearer；API Key 哈希查库得到租户。
+  AUTH_ENABLED=false 时回落到开发租户 tenant_demo。
+
+app/core/exceptions.py
+  AppError + ErrorCode 枚举；业务错误统一转 JSON（见 main 的 handler）。
+
+app/core/logging.py
+  日志初始化（控制台 + 滚动文件等）。
+
+app/core/middleware.py
+  request_response_log_middleware：请求/响应体日志（受 settings 开关控制）。
+
+app/core/http_clients.py
+  ExternalHttpClients：共享 httpx.AsyncClient（model / llm / rerank 等），避免每次新建连接。
+
+app/core/flow_run_token.py
+  FlowRunTokenMiddleware：与 CodingFlow 联调用的 X-Flow-Token / Run-Token 校验（可选）。
+
+app/core/index_versions.py
+  DEFAULT_INDEX_VERSION="v2"；LEGACY_INDEX_VERSION="v1"。
+  v2 启用 contextual retrieval_text、图扩展、上下文扩展等；v1 为旧行为。
+
+
+---------------------------------------------------------------------------
+4.2 API 层 app/api/v1
+---------------------------------------------------------------------------
+
+app/api/v1/router.py
+  汇总 /api/v1 下 auth / knowledge_bases / documents / rag 四个子路由。
+
+app/api/v1/deps.py
+  get_current_tenant：Depends(get_db) + Header Authorization → TenantContext。
+
+app/api/v1/routes/auth.py
+  GET /auth/me → AuthMeService（当前租户/套餐信息，索引无关）。
+
+app/api/v1/routes/knowledge_bases.py
+  KB CRUD、文件树；索引版本 list / rebuild / activate / delete。
+
+app/api/v1/routes/documents.py
+  文档上传（multipart 或 JSON）、详情、删除、reindex。
+
+app/api/v1/routes/rag.py
+  POST /rag/retrieve → RagService.retrieve
+  POST /rag/research → ResearchService.research
+  POST /rag/feedback → FeedbackService
+  （隐藏头 X-Eval-Allow-Supplement 仅离线评测关闭补查轮）
+
+
+---------------------------------------------------------------------------
+4.3 数据模型 app/models + db + repositories
+---------------------------------------------------------------------------
+
+领域关系（租户隔离贯穿所有表 tenant_id）：
+
+  Tenant(plan=free|standard|pro)
+    ├─ ApiKey（hashed key）
+    └─ KnowledgeBase(settings JSON, active_index_version)
+         ├─ KnowledgeBaseIndexVersion（building/ready/active/...）
+         ├─ Document(status, content, source_file_*)
+         │    └─ Chunk(embedding Vector, retrieval_text, section_*, metadata)
+         └─ ChunkRelation(source→target, type=reference, 按 index_version)
+
+app/models/tenant.py          租户；plan 字段驱动能力上限
+app/models/api_key.py         API Key（存哈希与前缀，不存明文）
+app/models/knowledge_base.py  知识库；settings 可放同义词等；active_index_version
+app/models/index_version.py   每 KB 多版本索引元数据
+app/models/document.py        文档正文/文件路径/状态
+app/models/chunk.py           切块 + pgvector embedding + 章节元数据
+app/models/chunk_relation.py  显式引用边（图检索/上下文扩展用）
+
+app/db/base.py                SQLAlchemy Declarative Base
+app/db/session.py             Engine / SessionLocal / get_db 依赖注入
+
+repositories/*                薄数据访问层，按实体拆分：
+  tenant_repository / api_key_repository / knowledge_base_repository /
+  document_repository / chunk_repository / chunk_relation_repository /
+  index_version_repository
+  → Service 不直接拼复杂 SQL 时优先走这里。
+
+
+---------------------------------------------------------------------------
+4.4 Schemas（API 契约）app/schemas
+---------------------------------------------------------------------------
+
+app/schemas/common.py     success_response / error_response 统一壳
+app/schemas/auth.py       /auth/me 响应
+app/schemas/knowledge_base.py  KB 创建/更新/树
+app/schemas/document.py   上传与文档详情
+app/schemas/rag.py        ★ RetrieveRequest/Data、档位选项、chunk/evidence/metadata
+app/schemas/research.py   ★ ResearchRequest/Data、State、Plan、Round、EvidencePack 等
+app/schemas/feedback.py   检索反馈
+app/schemas/hybrid_search.py / rerank.py  局部类型（融合/精排相关）
+
+
+---------------------------------------------------------------------------
+4.5 租户策略 app/tenant
+---------------------------------------------------------------------------
+
+app/tenant/plan_presets.py
+  free/standard/pro 的 features（允许哪些 profile、能否 hybrid/rerank/research）
+  与 limits（QPS、日限额、KB 数、文档数等）。
+
+app/tenant/plan_resolver.py
+  从 Tenant.plan 解析出 PlanContext（找不到则安全降级）。
+
+app/tenant/retrieve_presets.py
+  speed/balanced/quality 的具体 retrieval/rerank/query/evidence 参数包；FIXED_RRF_K=60。
+
+app/tenant/retrieve_policy.py
+  resolve_retrieve_request：命名档位禁止乱覆盖高级字段；custom 才可细调；
+  再按套餐天花板关掉无权能力，产出 TenantPolicyMetadata。
+
+
+---------------------------------------------------------------------------
+4.6 入库相关 Services + Tasks + Parsers + Utils
+---------------------------------------------------------------------------
+
+app/services/document_service.py
+  上传编排、详情、删除、重索引门禁；调 IndexingService 建档 + 派发 Celery。
+
+app/services/document_ingestion.py
+  prepare_document_content：有 content 直通；否则读盘 + registry 选 parser。
+
+app/services/indexing_service.py
+  ★ 索引核心：create_*_record、index_existing_document、index_document_version、
+  split/embed/双写存储。create_indexing_service 工厂装配依赖。
+
+app/services/knowledge_base_service.py
+  KB 生命周期；创建时 IndexVersionService.create_initial；删除时 purge chunks。
+
+app/services/index_version_service.py
+  多版本：初始/排队重建/异步 rebuild/激活/删除；building 时禁止改文档。
+
+app/services/reindex_service.py
+  queue_document_reindex：purge 活跃版本 chunks → PROCESSING → 再入队。
+
+app/services/chunk_purge_service.py
+  删 DB chunks（可按 index_version）+ 可选 ES 按 document 删除。
+
+app/services/reference_relation_service.py
+  从正文解析显式引用，写 ChunkRelation；仅整库 rebuild 调用。
+
+app/services/quota_service.py
+  上传/处理中文档数等配额检查（结合 plan limits）。
+
+app/tasks/indexing.py
+  index_document_task / rebuild_knowledge_base_index_task；可重试错误判定。
+
+app/providers/parsers/base.py       ParsedDocument + DocumentParser 接口
+app/providers/parsers/registry.py   扩展名校验；按文件选 parser
+app/providers/parsers/markdown.py   md/txt → 文本
+app/providers/parsers/pdf.py        PyMuPDF 按页抽文本
+app/providers/parsers/docx.py       mammoth→HTML→markdownify
+
+app/utils/markdown_splitter.py
+  ★ 真实切分器：标题分区、块类型、表格分行、reference_pointer、
+  section_id、build_retrieval_text、低信息量判定等。
+
+app/utils/text_splitter.py
+  简单定长重叠切分；当前索引主路径未用（遗留）。
+
+app/utils/document_storage.py
+  上传文件存取：{storage}/{tenant}/{doc_id}/{filename}
+
+app/utils/status.py / tenant_status.py
+  文档状态码、租户状态常量。
+
+app/utils/id_generator.py / api_key_crypto.py / kb_settings.py
+  UUID；API Key 哈希；KB settings 读写辅助。
+
+
+---------------------------------------------------------------------------
+4.7 检索相关 Services（读路径主干）
+---------------------------------------------------------------------------
+
+app/services/rag_service.py
+  ★ 对外 retrieve 门面：策略解析、限流、query 处理、委托 RetrieveOnce、
+  evidence 编排、观测、返回 RetrieveData。
+  内部还提供 _retrieve_multi_kb / _run_vector_scope_branch / _run_bm25_scope_branch /
+  _maybe_rerank 等，作为 RetrieveOnceBackend 被 retrieve_once 调用。
+
+app/services/retrieve_once_service.py
+  ★「单次确定性检索」内核：召回→过滤→图注入→精排→上下文扩展。
+  不含套餐/限流/query rewrite/evidence LLM；供 /retrieve 与 Research 共用。
+
+app/services/hybrid_search_service.py
+  fuse_by_rrf：按 (kb_id, chunk_id) 合并双路排名，RRF 打分排序。
+
+app/services/retrieval_candidate_filter.py
+  召回后过滤（低信息量/无效候选等），产出 filter metadata。
+
+app/services/graph_candidate_expansion_service.py
+  以召回块为 seed，沿 ChunkRelation 注入相关块（rerank 前扩大候选池）。
+
+app/services/context_expansion_service.py
+  精排后对 anchor 补邻居块与引用目标，控制每锚点补充量与字符上限。
+
+app/services/evidence_orchestration_service.py
+  可选 LLM：把问题拆 aspect，从候选里挑 core/supporting 证据，不生成最终答案。
+
+app/services/evidence_pack_builder.py
+  把 LLM/规则选出的引用落成 EvidencePack（含 status complete/partial 等）。
+
+app/services/rate_limit_service.py
+  Redis 计 QPS 与日检索次数（与 plan limits 配合）。
+
+app/services/feedback_service.py
+  用户对检索结果的反馈提交。
+
+app/services/auth_me_service.py
+  组装当前租户身份与套餐展示信息。
+
+
+---------------------------------------------------------------------------
+4.8 Research 相关 Services
+---------------------------------------------------------------------------
+
+app/services/research_service.py
+  ★ 编排有界 Research；固定检索合同；run() 状态机；组装 ResearchData。
+
+app/services/research_planner_service.py
+  FAST LLM：输出 problem_type / aspects / initial queries（结构化 JSON）。
+
+app/services/research_parallel_retrieval_service.py
+  多 query 并行调 retrieve_once；信号量限制并发；汇总成功/失败任务。
+
+app/services/research_candidate_fusion_service.py
+  多路 RetrieveOnceResult → 去重融合为 ResearchCandidate 列表。
+
+app/services/research_decider_service.py
+  FAST LLM：判断证据是否足够；列出 missing aspects 与 next_queries。
+
+app/services/research_supplement_service.py
+  第二轮补查：再跑并行检索，统计 new_chunk_count。
+
+app/services/research_finalizer_service.py
+  STRONG LLM：基于候选生成最终 answer + 规范化 evidence_pack。
+
+app/services/research_limits.py
+  轮次、LLM 调用次数、超时、初始/补查 query 上限等常量。
+
+app/services/research_query_safety.py
+  补查 query 不安全时拦截（防提示注入类检索词等）。
+
+
+---------------------------------------------------------------------------
+4.9 Providers（外部能力适配层）
+---------------------------------------------------------------------------
+
+Embedding
+  providers/embedding/base.py              接口
+  providers/embedding/factory.py           按 settings 选实现
+  providers/embedding/openai_compatible.py 调兼容 /embeddings
+  providers/embedding/local_hash.py        本地哈希伪向量（无外网调试）
+
+向量库
+  providers/vectorstores/base.py
+  providers/vectorstores/pgvector.py       ★ 写入/相似度检索 chunks.embedding
+
+关键词
+  providers/keyword_search/base.py
+  providers/keyword_search/elasticsearch.py ★ BM25 索引与检索
+
+LLM
+  providers/llm/base.py
+  providers/llm/openai_compatible.py       chat completions
+  providers/llm/role_router.py             FAST=llm_model / STRONG=llm_strong_model
+
+Query 处理
+  providers/query/base.py                  QueryProcessResult 等
+  providers/query/pipeline.py             ★ rewrite + synonym 编排
+  providers/query/llm_rewrite.py           LLM 改写
+  providers/query/noop.py                  原样透传
+  providers/query/synonym_expander.py      基于 KB settings 同义词表扩展检索串
+
+Rerank
+  providers/rerank/base.py
+  providers/rerank/qwen3.py                ★ Qwen3-Rerank HTTP
+  providers/rerank/llm.py                  LLM 打分式精排（备选）
+  providers/rerank/noop.py                 关闭时直通截断 top_k
+
+
+---------------------------------------------------------------------------
+4.10 可观测性 app/observability
+---------------------------------------------------------------------------
+
+app/observability/langfuse_client.py
+  RetrieveObservability：检索 trace（可关）。
+
+app/observability/research_observability.py
+  Research 各阶段（planner/round/decider/finalizer）埋点。
+
+
+================================================================================
+【5】前端 frontend/src（与后端如何对齐）
+================================================================================
+
+frontend/src/main.tsx
+  React 入口；挂 AppProvider（QueryClient 等）。
+
+frontend/src/App.tsx
+  路由：
+    /              KnowledgeUploadPage   创建库 + 上传
+    /knowledge-bases KnowledgeFileTreePage 知识库树/文档状态
+    /retrieve      RetrievePage          检索（含 research 能力入口视实现而定）
+
+frontend/src/lib/http.ts
+  axios 实例；自动带 Bearer API_KEY；业务码 20010 视为未授权。
+
+frontend/src/services/*
+  knowledgeBaseService / documentService / ragService / authService
+  → 分别打 /api/v1/knowledge-bases、/documents、/rag/*、/auth/me
+
+frontend/src/types/api.ts
+  与后端 schemas 对齐的 TS 类型。
+
+frontend/src/pages/*
+  页面编排；hooks/useUploadDocuments 处理批量上传。
+
+frontend/src/components/*
+  头栏、确认框、状态徽章、套餐徽章、Markdown 渲染、基础 UI。
+
+frontend/src/utils/tenantPlan.ts
+  前端侧套餐能力提示（与后端 plan 概念对应，不能替代后端强制）。
+
+
+================================================================================
+【6】评测、脚本、迁移（知道用途即可）
+================================================================================
+
+eval/core/
+  dataset.py     评测集加载
+  models.py      EvalCase / ExperimentConfig 等
+  runner.py      ★ 调真实 API 跑 baseline vs candidate 对照实验
+  metrics.py     指标计算
+  experiment.py  实验配置校验/展开
+  report.py      出报告
+
+scripts/
+  create_tenant.py / create_api_key.py / update_tenant_plan.py
+  run_eval.py / run_retrieval_eval.py / compare_agentic_research.py
+  reindex_knowledge_base.py / rebuild_context_index.py / backfill_v1_index_version.py
+  以及若干 verify_* 冒烟脚本
+
+migrations/versions/
+  0001 初表 → 0002 租户与 Key → … → 0009 chunk 图 → 0010 去掉 retrieval_logs
+  → 0011 默认索引版本切到 v2
+  用 alembic upgrade head 应用。
+
+
+================================================================================
+【7】用「一次请求」把关系串起来（心智模型检查）
+================================================================================
+
+场景 1：上传一份 PDF
+  documents.upload_file
+    → DocumentService.upload_file
+      → save_document_file + create_file_document_record
+      → index_document_task.delay
+  Worker:
+    IndexingService.index_existing_document
+      → PdfParser → MarkdownStructuredSplitter → embed
+      → PgVectorStore + Elasticsearch
+      → Document.status=SUCCESS
+
+场景 2：balanced 档位检索
+  /rag/retrieve {profile:balanced, kb_ids, query}
+    → resolve_retrieve_request → hybrid 参数包
+    → QueryPipeline（noop）
+    → retrieve_once：vector∥bm25 → RRF → filter → (v2 graph) → (无 rerank)
+      → context expand
+    → evidence 默认关
+    → 返回 retrieved_chunks + metadata.tenant_policy
+
+场景 3：pro 租户 Research
+  /rag/research
+    → 套餐检查 research_allowed
+    → 强制 hybrid+rerank+v2 合同
+    → Planner 拆 query
+    → 并行 retrieve_once × N
+    → Decider 不够则 Supplement 再一轮
+    → Finalizer 出 answer + evidence_pack
+
+
+================================================================================
+【8】吃透时的抓手（少走弯路）
+================================================================================
+
+1. 先分清「写路径 IndexingService」和「读路径 RagService/RetrieveOnce」，
+   两边共享的是 Chunk 表 + Embedding 模型维度 + index_version 语义。
+
+2. RetrieveOnce 是检索原子；RagService 是产品门面；Research 是多轮编排器。
+   改召回算法优先动 retrieve_once / _retrieve_multi_kb / hybrid；
+   改产品策略优先动 tenant/* 与 research_service 固定合同。
+
+3. v1 vs v2：
+   v1=LEGACY，弱化图与上下文扩展；
+   v2=默认，retrieval_text 参与 embedding，rebuild 后有引用边。
+
+4. 命名档位（speed/balanced/quality）不允许请求里夹带 top_k/retrieval_options 等覆盖；
+   要细调必须 profile=custom，且仍受套餐天花板限制。
+
+5. 前端只是壳；权限与能力最终以后端 PlanResolver + retrieve_policy 为准。
+
+6. 嵌套目录 rag-center/rag-center/ 不要当主工程改；主代码在仓库根下的 app/。
+
+
+================================================================================
+【9】文件速查表（按名字找职责）
+================================================================================
+
+入口          app/main.py, app/celery_app.py
+路由          app/api/v1/routes/{auth,knowledge_bases,documents,rag}.py
+鉴权配置      app/core/{auth,config,exceptions,http_clients,flow_run_token}.py
+模型          app/models/{tenant,api_key,knowledge_base,document,chunk,chunk_relation,index_version}.py
+入库          indexing_service, document_service, document_ingestion, tasks/indexing
+切分解析      utils/markdown_splitter, providers/parsers/*
+检索门面      rag_service, retrieve_once_service, hybrid_search_service
+检索增强      graph_candidate_expansion, context_expansion, evidence_orchestration
+Research      research_*_service.py（planner/parallel/fusion/decider/supplement/finalizer）
+策略          tenant/{plan_presets,plan_resolver,retrieve_presets,retrieve_policy}.py
+适配器        providers/{embedding,vectorstores,keyword_search,llm,query,rerank}/*
+前端          frontend/src/{App,pages,services,lib}/*
+评测          eval/core/*, scripts/run_*.py
+
+
+================================================================================
+完
+说明：本文按源码调用关系整理，便于「顺着请求读代码」。细节实现以对应 .py 为准；
+若与 docs 下其他万字解析文有表述差异，以当前源码行为优先。
+================================================================================
